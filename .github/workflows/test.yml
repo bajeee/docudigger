@@ -1,10 +1,11 @@
-name: Tests
-on: [push, pull_request]
+name: Tests and Docker build
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -16,5 +17,34 @@ jobs:
           PUPPETEER_SKIP_DOWNLOAD: 'true'
       - run: npx puppeteer browsers install chrome
       - run: TEST_CHROMIUM_PATH="$(node -p "require('puppeteer').executablePath()")" npm test
-      - run: docker build -f dockerfile -t docudigger-private-mail:test .
-      - run: docker run --rm docudigger-private-mail:test node bin/run scrape amazon --help
+      - name: Validate Compose and build the production image
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          docker compose build --pull
+      - name: Verify the production image and entrypoint
+        run: |
+          docker run --rm --network none --security-opt no-new-privileges:true docudigger-private-mail:local sh -ec '
+            test "$(id -u)" -ne 0
+            test -w "$DOCUDIGGER_STATE_DIR"
+            test -w "$FILE_DESTINATION_FOLDER"
+            test -w "$LOG_PATH"
+            chromium --version
+            command -v openssl
+            node bin/run scrape amazon --help
+          '
+      - name: Run all functional tests inside the production image
+        run: |
+          docker run --rm --network none --security-opt no-new-privileges:true \
+            --shm-size=256m \
+            --env TEST_CHROMIUM_PATH=/usr/bin/chromium \
+            --env SMTP_ENABLED=false \
+            --mount "type=bind,source=$PWD/test/fork,target=/app/test/fork,readonly" \
+            docudigger-private-mail:local node --test test/fork/*.test.cjs
+      - name: Verify one-shot failure is propagated by the container
+        run: |
+          status=0
+          docker run --rm --network none --env RECURRING=false --env AMAZON_TLD=invalid \
+            docudigger-private-mail:local >container.log 2>&1 || status=$?
+          cat container.log
+          test "$status" -eq 1
