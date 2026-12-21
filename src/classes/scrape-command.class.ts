@@ -6,7 +6,7 @@ import { Browser, Page, Puppeteer } from './puppeteer.class';
 import { isRunningInDocker } from '../helpers/process.helper';
 import { FileHandler } from '../commands/scrape/amazon/helpers/file.helper';
 import { Scrape } from '../interfaces/scrape.interface';
-import { atomicWrite, integerValue } from '../helpers/config.helper';
+import { atomicWrite, integerValue, stateDirectory } from '../helpers/config.helper';
 
 export type ScrapeFlags<T extends typeof Command> = Interfaces.InferredFlags<(typeof ScrapeCommand)['baseFlags'] & T['flags']> & BaseFlags<T>;
 export type ScrapeArgs<T extends typeof Command> = Interfaces.InferredArgs<T['args']>;
@@ -28,7 +28,7 @@ export abstract class ScrapeCommand<T extends typeof Command> extends BaseComman
   public async init(): Promise<void> {
     await super.init();
     this.fileHandler = new FileHandler(this.logger, this.flags, this.pluginName);
-    this.processJsonFile = path.resolve(process.env.DOCUDIGGER_STATE_DIR || this.flags.fileDestinationFolder, 'process.json');
+    this.processJsonFile = path.join(stateDirectory(), 'process.json');
   }
   protected async initFlags() {
     const { flags } = await this.parse({ flags: this.ctor.flags, baseFlags: (super.ctor as typeof ScrapeCommand).baseFlags, args: this.ctor.args, strict: this.ctor.strict });

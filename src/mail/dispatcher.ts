@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import nodemailer from 'nodemailer';
-import { atomicWrite, booleanValue, integerValue, secret, sha256 } from '../helpers/config.helper';
+import { atomicWrite, booleanValue, integerValue, secret, setupSecret, sha256 } from '../helpers/config.helper';
 import { MAX_PDF_BYTES, validPdf } from '../commands/scrape/amazon/helpers/file.helper';
 
 export interface MailConfig {
@@ -25,7 +25,7 @@ export function mailConfig(): MailConfig | undefined {
   const port = integerValue(process.env.SMTP_PORT, 587, 1, 65535);
   const secure = booleanValue(process.env.SMTP_SECURE, port === 465);
   const user = secret('SMTP_USER');
-  const password = secret('SMTP_PASSWORD');
+  const password = setupSecret('SMTP_PASSWORD');
   if (!!user !== !!password) throw new Error('SMTP_USER and SMTP_PASSWORD must be configured together');
   return { host, from, to, port, secure, user, password,
     sendExisting: booleanValue(process.env.SMTP_SEND_EXISTING),

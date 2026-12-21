@@ -17,14 +17,14 @@ export class Puppeteer {
     this.inDocker = inDocker;
   }
 
-  public async setup(): Promise<Browser> {
+  public async setup(interactive = false): Promise<Browser> {
     const profile = path.resolve(process.env.AMAZON_PROFILE_DIR || path.join(process.env.DOCUDIGGER_STATE_DIR || "./data/state", "browser"));
     fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
     this.browser = await puppeteer.launch({
-      headless: this.inDocker ? true : !this.debug,
+      headless: interactive ? false : this.inDocker ? true : !this.debug,
       args: this.arguments,
       dumpio: false,
-      devtools: this.debug,
+      devtools: !interactive && this.debug,
       executablePath: this.getExecutablePath() || undefined,
       userDataDir: profile,
     });

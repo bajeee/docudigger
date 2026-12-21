@@ -72,13 +72,14 @@ export async function login(
     }
     if (await visible(page, passwordSelector)) {
       if (passwordSent) throw new Error('Amazon did not accept password submission; manual sign-in required');
-      if (!options.password) throw new Error('Amazon password is required for a fresh login');
+      if (!options.password) throw new Error('Amazon requires interactive sign-in; run setup amazon again');
       passwordSent = true;
       await submit(page, passwordSelector, options.password);
       continue;
     }
     if (await visible(page, emailSelector)) {
       if (emailSent) throw new Error('Amazon did not accept email submission');
+      if (!options.password) throw new Error('Amazon requires interactive sign-in; run setup amazon again');
       if (!options.username) throw new Error('Amazon username is required for a fresh login');
       emailSent = true;
       await submit(page, emailSelector, options.username);

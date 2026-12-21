@@ -13,9 +13,9 @@ import { fetchPdf, validPdf } from './helpers/file.helper';
 import { getOrderId, invoiceLinks, isAllowedAmazonUrl, parseOrderDate, scanningYears, yearPageUrl } from './helpers/order.helper';
 import { amazonSelectors as selectors } from './helpers/selectors.helper';
 import { mailConfig, MailDispatcher } from '../../../mail/dispatcher';
-import { atomicWrite, integerValue, secret, sha256 } from '../../../helpers/config.helper';
+import { atomicWrite, integerValue, secret, setupSecret, sha256, stateDirectory } from '../../../helpers/config.helper';
+import { amazonDefinition, checkAccount, bindAccount } from '../../../setup/amazon-session';
 
-const allowedTlds = ['de', 'com', 'co.uk', 'fr', 'it', 'es', 'nl', 'pl', 'se', 'com.be', 'ca', 'com.au', 'co.jp'];
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 type Link = { href: string; label: string };
 type Known = Record<string, { file: string; hash: string; checkedAt: string }>;
@@ -43,9 +43,9 @@ export default class Amazon extends ScrapeCommand<typeof Amazon> {
 
   public async run(): Promise<void> {
     const tld = this.flags.tld;
-    if (!allowedTlds.includes(tld)) throw new Error('Unsupported or invalid AMAZON_TLD');
+    this.definition = amazonDefinition(tld);
     const config = mailConfig();
-    const stateDir = path.resolve(process.env.DOCUDIGGER_STATE_DIR || this.flags.fileDestinationFolder);
+    const stateDir = stateDirectory();
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     this.knownPath = path.join(stateDir, 'invoice-sources.json');
     if (fs.existsSync(this.knownPath)) {
@@ -60,25 +60,16 @@ export default class Amazon extends ScrapeCommand<typeof Amazon> {
       if (this.flags.yearFilter !== undefined) integerValue(this.flags.yearFilter, 2026, 1995, DateTime.now().year);
       integerValue(this.flags.lookbackDays, 90, 1, 3650);
       integerValue(this.flags.maxPages, 500, 1, 100000);
-      this.definition = {
-        tld, loginPage: `https://www.amazon.${tld}/ap/signin`,
-        orderPage: `https://www.amazon.${tld}/your-orders/orders`
-      };
-      this.currentPage = await this.newPage();
-      const configuredUsername = secret('AMAZON_USERNAME');
+      const configuredUsername = setupSecret('AMAZON_USERNAME');
       const configuredPassword = secret('AMAZON_PASSWORD');
       const username = this.flags.username || configuredUsername;
       const password = this.flags.password || configuredPassword;
       if (!username) throw new Error('Amazon username is required to bind this data volume to an account');
       // Keep profile, invoices and recipient journal isolated per Amazon account.
-      const accountFile = path.join(stateDir, 'account.json');
-      const accountKey = sha256(tld + '\n' + username.trim().toLowerCase());
-      if (fs.existsSync(accountFile)) {
-        const account = JSON.parse(fs.readFileSync(accountFile,'utf8'));
-        if (account.key !== accountKey) throw new Error('Amazon account changed; use a different data volume and profile');
-      }
+      checkAccount(stateDir, tld, username);
+      this.currentPage = await this.newPage();
       if (!await login(this.currentPage, selectors, { username, password }, this.definition, this.logger)) throw new Error('Login failed');
-      if (!fs.existsSync(accountFile)) atomicWrite(accountFile, JSON.stringify({ key: accountKey }, null, 2));
+      bindAccount(stateDir, tld, username);
       this.definition.lang = await this.currentPage.$eval('html', el => el.lang || 'de-DE');
       const available = await this.getPossibleYears();
       const today = DateTime.now();
