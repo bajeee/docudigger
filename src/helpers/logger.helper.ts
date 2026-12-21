@@ -24,16 +24,9 @@ export const createLogger = (
     level: logLevel.toString(),
     format: logFormat,
 
-    rejectionHandlers: [
-      new winston.transports.File({ filename: `rejections.log` }),
-    ],
-    exceptionHandlers: [
-      new winston.transports.File({ filename: `exceptions.log` }),
-    ],
     transports: [
       new winston.transports.Console({
-        handleExceptions: true,
-        handleRejections: true,
+
       }),
       new winston.transports.File({
         filename: path.join(logPath, `error.log`).normalize(),

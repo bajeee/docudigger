@@ -3,7 +3,7 @@ import { InvoiceStatus, InvoiceStatusMessages } from "../enums/invoice-status.en
 export interface Invoice {
     url: string;
     status: InvoiceStatus
-    statusMessage: keyof InvoiceStatusMessages
+    statusMessage?: keyof InvoiceStatusMessages
 
     path?: string
 }

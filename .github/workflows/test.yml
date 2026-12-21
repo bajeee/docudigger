@@ -1,0 +1,20 @@
+name: Tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+      - run: npx puppeteer browsers install chrome
+      - run: TEST_CHROMIUM_PATH="$(node -p "require('puppeteer').executablePath()")" npm test
+      - run: docker build -f dockerfile -t docudigger-private-mail:test .
+      - run: docker run --rm docudigger-private-mail:test node bin/run scrape amazon --help

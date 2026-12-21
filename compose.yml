@@ -1,0 +1,16 @@
+services:
+  docudigger:
+    build:
+      context: .
+      dockerfile: dockerfile
+    image: docudigger-private-mail:local
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - docudigger-data:/data
+    shm_size: 256mb
+    security_opt:
+      - no-new-privileges:true
+    # No ports are exposed. The browser profile and mail journal stay local.
+volumes:
+  docudigger-data:

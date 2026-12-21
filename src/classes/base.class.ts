@@ -3,7 +3,7 @@ import winston from 'winston';
 import { createLogger } from '../helpers/logger.helper';
 import { LogLevel } from '../loglevel';
 import { parseBool } from '../helpers/parse-bool.helper';
-import { exitListener } from '../helpers/exit.helper';
+
 
 export type BaseFlags<T extends typeof Command> = Interfaces.InferredFlags<typeof BaseCommand[`baseFlags`] & T[`flags`]>
 export type BaseArgs<T extends typeof Command> = Interfaces.InferredArgs<T[`args`]>
@@ -23,10 +23,10 @@ export abstract class BaseCommand<T extends typeof Command> extends Command {
             env: `LOG_LEVEL`,
         })(),
 
-        debug: Flags.boolean({ char: `d`, default: true, env: `DEBUG`, parse: parseBool  }),
+        debug: Flags.boolean({ char: `d`, default: false, env: `DEBUG`, parse: parseBool  }),
         logPath: Flags.string({ char: `l`, description: `Log path`, default: `./logs/`, env: `LOG_PATH` }),
-        recurring: Flags.boolean({ char: `r`, default: true, env: `RECURRING`, parse: parseBool  }),
-        recurringCron: Flags.string(({ char: `c`, description: `Cron pattern to execute periodically`, env: `RECURRING_PATTERN`, default: `*/30 * * * *`, dependsOn: [`recurring`] }))
+        recurring: Flags.boolean({ char: `r`, default: false, env: `RECURRING`, parse: parseBool  }),
+        recurringCron: Flags.string(({ char: `c`, description: `Cron pattern to execute periodically`, env: `RECURRING_PATTERN`, default: `*/30 * * * *` }))
 
     };
 
@@ -38,8 +38,7 @@ export abstract class BaseCommand<T extends typeof Command> extends Command {
 
         this.logger = createLogger(this.flags?.logLevel || LogLevel.info, this.flags?.logPath || `./logs/`, this.id);
         this.logger.debug(`Command ${this.id} initialized`);
-        this.logger.debug(`Flags: ${JSON.stringify(this.flags)}`);
-        exitListener(this.logger);
+        // Never log parsed flags: they can contain login credentials.
         return Promise.resolve();
     }
 
@@ -61,7 +60,8 @@ export abstract class BaseCommand<T extends typeof Command> extends Command {
     }
 
     protected async finally(_: Error | undefined): Promise<unknown> {
-        // called after run and catch regardless of whether or not the command errored
+        // The scheduled parent keeps its logger; each finished child releases file streams.
+        if (this.logger && !(this.pluginName === "all" && this.flags.recurring)) this.logger.end();
         return super.finally(_);
     }
 }

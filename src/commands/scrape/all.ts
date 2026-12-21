@@ -1,43 +1,27 @@
-
-
-import { BaseCommand } from "../../classes/base.class";
+import { BaseCommand } from '../../classes/base.class';
 import cron from 'node-cron';
 
-
 export default class All extends BaseCommand<typeof All> {
-  public pluginName = `all`;
-  static description = `Scrapes all websites periodically`;
-  static summary = ``;
-
-  static examples = [
-    `<%= config.bin %> <%= command.id %>`,
-  ];
-
-  static flags = {
-
-  };
-
+  public pluginName = 'all';
+  static description = 'Scrape providers once or on a schedule';
+  static flags = {};
+  private running = false;
   public async run(): Promise<void> {
-
-
-    // if(!this.flags.recurring){
-    //     return;
-    // }
-
-    await this.runAll();
-
-    if (!this.flags.recurring) {
-      cron.schedule(this.flags.recurringCron, async () => {
-
-        await this.runAll();
-
-      });
+    const recurring = this.flags.recurring;
+    if (recurring && !cron.validate(this.flags.recurringCron)) throw new Error('Invalid RECURRING_PATTERN');
+    await this.runAll(recurring);
+    if (recurring) {
+      cron.schedule(this.flags.recurringCron, () => { void this.runAll(true); }, { timezone: process.env.TZ || 'Europe/Berlin' });
+      this.logger.info('Recurring invoice checks scheduled');
     }
-
   }
-
-  private runAll(): Promise<unknown> {
-    this.logger.info(`runAll`);
-    return Promise.all([this.config.runCommand(`scrape:amazon`)]);
+  private async runAll(recurring: boolean): Promise<void> {
+    if (this.running) { this.logger.warn('Previous scrape still running, skipping overlapping trigger'); return; }
+    this.running = true;
+    try { await this.config.runCommand('scrape:amazon', []); }
+    catch (error) {
+      this.logger.error('Invoice check failed; see last run status and logs');
+      if (!recurring) throw error;
+    } finally { this.running = false; }
   }
 }

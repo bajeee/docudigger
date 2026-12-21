@@ -1,5 +1,6 @@
 import puppeteer, { Browser, Page } from "puppeteer";
 import * as fs from "fs";
+import path from "node:path";
 
 export { Browser, Page };
 
@@ -17,23 +18,26 @@ export class Puppeteer {
   }
 
   public async setup(): Promise<Browser> {
+    const profile = path.resolve(process.env.AMAZON_PROFILE_DIR || path.join(process.env.DOCUDIGGER_STATE_DIR || "./data/state", "browser"));
+    fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
     this.browser = await puppeteer.launch({
       headless: this.inDocker ? true : !this.debug,
       args: this.arguments,
       dumpio: false,
       devtools: this.debug,
-      executablePath: this.getExecutablePath(),
+      executablePath: this.getExecutablePath() || undefined,
+      userDataDir: profile,
     });
     return this.browser;
   }
 
   private getExecutablePath(): string {
-    return this.locateChrome();
+    return process.env.PUPPETEER_EXECUTABLE_PATH || this.locateChrome();
   }
 
   private locateChrome(): string {
     let paths: string[];
-    console.log("Platform: ", process.platform);
+
 
     switch (process.platform) {
       case `darwin`:

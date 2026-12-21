@@ -1,7 +1,7 @@
 {
   "name": "@disane-dev/docudigger",
-  "version": "2.0.7",
-  "description": "Universal and extensible document scraper to get documents from pages (like customer portals etc.)",
+  "version": "2.0.7-private-mail.1",
+  "description": "Docudigger fork for Amazon invoices with built-in SMTP delivery",
   "author": "Marco Franke @Disane87",
   "bin": {
     "docudigger": "./bin/run"
@@ -26,8 +26,10 @@
     "@oclif/plugin-plugins": "^5.1.3",
     "luxon": "^3.4.4",
     "node-cron": "^3.0.3",
+    "nodemailer": "10.6.10",
     "puppeteer": "^23.6.1",
-    "winston": "^3.13.0"
+    "winston": "^3.13.0",
+    "tslib": "^2.6.2"
   },
   "devDependencies": {
     "@commitlint/config-conventional": "^19.2.2",
@@ -46,6 +48,7 @@
     "@types/mocha": "^10.0.6",
     "@types/node": "^22.8.5",
     "@types/node-cron": "^3.0.11",
+    "@types/nodemailer": "8.0.2",
     "@types/puppeteer": "^7.0.4",
     "@types/winston": "^2.4.4",
     "@typescript-eslint/eslint-plugin": "^8.12.2",
@@ -76,7 +79,6 @@
     "semantic-release-github-pullrequest": "1.3.0",
     "shx": "^0.3.4",
     "ts-node": "^10.9.2",
-    "tslib": "^2.6.2",
     "typescript": "^5.4.5",
     "typescript-eslint": "^8.12.2"
   },
@@ -87,8 +89,9 @@
       "strategy": "pattern",
       "target": "./dist/commands",
       "globPatterns": [
-        "**/*.+(js|cjs|mjs|ts|tsx|mts|cts)",
-        "!**/*.helper.(ts|js|d|d.ts|d.js)"
+        "**/*.js",
+        "!**/*.helper.js",
+        "!**/helpers/**"
       ]
     },
     "plugins": [
@@ -102,42 +105,16 @@
         "description": "Scrape tha interwebz"
       }
     },
-    "hooks": {
-      "prerun": "./dist/hooks/prerun/prerun"
-    }
+    "hooks": {}
   },
   "scripts": {
-    "postinstall": "npx --yes ignore-dependency-scripts \"ts-node ./scripts/postinstall.ts\"",
-    "prestart": "npm run lint",
-    "start": "cd ./bin && dev scrape amazon",
-    "start:debug": "node --inspect=0.0.0.0:9229 ./bin/run scrape all",
-    "prebuild": "npm run clean && npm run lint",
     "build": "tsc -b",
-    "lint": "eslint ./src --fix",
-    "postpack": "shx rm -f oclif.manifest.json",
-    "posttest": "npm run lint",
-    "prepack": "npm shrinkwrap",
-    "test": "mocha --forbid-only \"test/**/*.test.ts\"",
-    "version": "npx oclif readme",
-    "presemantic-release": "npm run build",
-    "semantic-release": "npx semantic-release",
-    "semantic-release:dry": "env-cmd npm run semantic-release -- -d --no-ci",
-    "semantic-release:run": "cross-env HUSKY=0 env-cmd npm run semantic-release -- --no-ci",
-    "semantic-release:ci": "npm run semantic-release",
-    "docker:release": "npm run clean && npm run push:docker",
-    "prepare": "husky && npm install -g @commitlint/cli @commitlint/config-conventional",
-    "clean": "shx rm -rf dist && npx mkdirp ./dist && shx rm -rf archive && npx mkdirp ./archive",
-    "prebuild:image": "npm pack && ts-node ./scripts/docker-version.ts",
-    "build:image": "env-cmd cross-var docker build --build-arg DOCUDIGGER_VERSION=$RELEASE_DOCKER_VERSION --pull --rm -f dockerfile -t ghcr.io/disane87/docudigger:$RELEASE_DOCKER_VERSION -t ghcr.io/disane87/docudigger:$GIT_BRANCH .",
-    "prestart:docker": "npm run build:image",
-    "start:docker": "docker run --env-file .env -v \"C:/temp/docudigger/:/app/docudigger\" ghcr.io/disane87/docudigger:dev",
-    "prepush:docker": "cross-var npm run build:image",
-    "push:docker": "cross-var docker push ghcr.io/disane87/docudigger -a",
-    "check:updates": "npx npm-check -u",
-    "test:actions": "act --secret-file .secrets"
+    "test": "npm run build && node --test test/fork/*.test.cjs",
+    "start": "node bin/run scrape all",
+    "lint": "tsc --noEmit"
   },
   "engines": {
-    "node": ">=12.0.0"
+    "node": ">=22"
   },
   "bugs": "https://github.com/Disane87/docudigger/issues",
   "keywords": [

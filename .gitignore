@@ -148,3 +148,9 @@ data
 process.json
 documents/
 .secrets
+
+# Private invoice, login and mail state
+/data/
+/.env
+/secrets/
+*.bundle

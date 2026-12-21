@@ -1,45 +1,35 @@
-ARG DOCUDIGGER_VERSION
-FROM satantime/puppeteer-node:20-slim
-ARG DOCUDIGGER_VERSION
+# Build the modified source rather than downloading the upstream release.
+FROM node:22-bookworm-slim AS build
+WORKDIR /app
+ENV PUPPETEER_SKIP_DOWNLOAD=true
+COPY package.json npm-shrinkwrap.json tsconfig.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY src ./src
+RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
+
+FROM node:22-bookworm-slim
+ENV NODE_ENV=production \
+    PUPPETEER_SKIP_DOWNLOAD=true \
+    PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
+    DOCUDIGGER_DOCKER=true \
+    DOCUDIGGER_STATE_DIR=/data/state \
+    AMAZON_PROFILE_DIR=/data/state/browser \
+    AMAZON_OTP_FILE=/data/state/amazon-otp \
+    FILE_DESTINATION_FOLDER=/data/invoices \
+    LOG_PATH=/data/logs \
+    RECURRING=true \
+    RECURRING_PATTERN="0 8,20 * * *" \
+    ONLY_NEW=true \
+    DEBUG=false \
+    TZ=Europe/Berlin
+RUN apt-get update && apt-get install -y --no-install-recommends chromium ca-certificates fonts-liberation dumb-init util-linux tzdata && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=build --chown=node:node /app/node_modules ./node_modules
+COPY --from=build --chown=node:node /app/dist ./dist
+COPY --chown=node:node package.json ./package.json
+COPY --chown=node:node bin/run ./bin/run
+COPY --chown=node:node docker-entrypoint.sh /app/docker-entrypoint.sh
+RUN mkdir -p /data/invoices /data/state /data/logs && chown -R node:node /data
 USER node
-WORKDIR /home/node/docudigger
-
-# USER root
-
-RUN mkdir -p data
-RUN mkdir -p logs
-
-ENV AMAZON_USERNAME=${AMAZON_USERNAME}
-ENV AMAZON_PASSWORD=${AMAZON_PASSWORD}
-ENV AMAZON_TLD=${AMAZON_TLD}
-ENV AMAZON_YEAR_FILTER=${AMAZON_YEAR_FILTER}
-ENV AMAZON_PAGE_FILTER=${AMAZON_PAGE_FILTER}
-ENV ONLY_NEW=true
-ENV FILE_DESTINATION_FOLDER="data"
-ENV FILE_FALLBACK_EXTENSION=".pdf"
-ENV DEBUG=${DEBUG}
-ENV LOG_PATH="logs"
-ENV LOG_LEVEL=${LOG_LEVEL}
-ENV RECURRING=true
-ENV RECURRING_PATTERN="*/30 * * * *"
-
-ENV DOCUDIGGER_VERSION=${DOCUDIGGER_VERSION}
-
-LABEL org.opencontainers.image.source=https://github.com/Disane87/docudigger
-LABEL org.opencontainers.image.description="Website scraper for getting invoices automagically as pdf (useful for taxes or DMS)"
-LABEL org.opencontainers.image.licenses="MIT"
-
-
-ENV NODE_ENV=production
-ENV NPM_CONFIG_PREFIX=/home/node/.npm-global
-ENV PATH=$PATH:/home/node/.npm-global/bin
-
-COPY ["*.tgz", "./"]
-
-RUN npm install -g concurrently --ignore-scripts
-RUN npm install -g @disane-dev/docudigger@${DOCUDIGGER_VERSION} --ignore-scripts
-# RUN npm install -g ./disane-dev-docudigger-2.0.6-dev.10.tgz --ignore-scripts
-RUN npm install -g puppeteer --production --silent
-RUN npx puppeteer browsers install chrome
-
-CMD ["concurrently","docudigger scrape all"]
+ENTRYPOINT ["dumb-init", "--", "/app/docker-entrypoint.sh"]
+CMD ["node", "bin/run", "scrape", "all"]

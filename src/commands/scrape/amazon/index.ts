@@ -1,332 +1,267 @@
-import { Flags } from "@oclif/core";
-import { DateTime } from "luxon";
-import { ElementHandle, HTTPResponse } from "puppeteer";
-import { Page } from "../../../classes/puppeteer.class";
-import { ScrapeCommand } from "../../../classes/scrape-command.class";
-import { InvoiceStatus } from "../../../enums/invoice-status.enum";
-import { login } from "./helpers/auth.helper";
-import { exit } from "../../../helpers/exit.helper";
-import { AmazonOptions } from "../../../interfaces/amazon-options.interface";
-import { AmazonDefinition } from "../../../interfaces/amazon.interface";
-import { Invoice } from "../../../interfaces/invoice.interface";
-import { Scrape } from "../../../interfaces/scrape.interface";
-import { AmazonSelectors } from "../../../interfaces/selectors.interface";
-import { WebsiteRun } from "../../../interfaces/website-run.interface";
-import { amazonSelectors } from "./helpers/selectors.helper";
+import { Flags } from '@oclif/core';
+import { DateTime } from 'luxon';
+import { ElementHandle, Page } from 'puppeteer';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ScrapeCommand } from '../../../classes/scrape-command.class';
+import { InvoiceStatus } from '../../../enums/invoice-status.enum';
+import { AmazonDefinition } from '../../../interfaces/amazon.interface';
+import { Invoice } from '../../../interfaces/invoice.interface';
+import { Scrape } from '../../../interfaces/scrape.interface';
+import { login } from './helpers/auth.helper';
+import { fetchPdf, validPdf } from './helpers/file.helper';
+import { getOrderId, invoiceLinks, isAllowedAmazonUrl, parseOrderDate, scanningYears, yearPageUrl } from './helpers/order.helper';
+import { amazonSelectors as selectors } from './helpers/selectors.helper';
+import { mailConfig, MailDispatcher } from '../../../mail/dispatcher';
+import { atomicWrite, integerValue, secret, sha256 } from '../../../helpers/config.helper';
+
+const allowedTlds = ['de', 'com', 'co.uk', 'fr', 'it', 'es', 'nl', 'pl', 'se', 'com.be', 'ca', 'com.au', 'co.jp'];
+const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+type Link = { href: string; label: string };
+type Known = Record<string, { file: string; hash: string; checkedAt: string }>;
 
 export default class Amazon extends ScrapeCommand<typeof Amazon> {
-  public pluginName = `amazon`;
-  static description = `Scrapes amazon invoices`;
-  static summary = `Used to get invoices from amazon`;
-
-  static examples = [
-    `<%= config.bin %> <%= command.id %>`,
-  ];
-
+  public pluginName = 'amazon';
+  static description = 'Download and optionally email invoices from Amazon order history';
   static flags = {
-    username: Flags.string({ char: `u`, description: `Username`, required: true, env: `AMAZON_USERNAME` }),
-    password: Flags.string({ char: `p`, description: `Password`, required: true, env: `AMAZON_PASSWORD` }),
-    tld: Flags.string({ char: `t`, description: `Amazon top level domain`, default: `de`, env: `AMAZON_TLD` }),
-    yearFilter: Flags.integer({ aliases: [`yearFilter`], description: `Filters a year`, env: `AMAZON_YEAR_FILTER` }),
-    pageFilter: Flags.integer({ aliases: [`pageFilter`], description: `Filters a page`, env: `AMAZON_PAGE_FILTER` }),
+    username: Flags.string({ char: 'u', description: 'Amazon username', env: 'AMAZON_USERNAME' }),
+    password: Flags.string({ char: 'p', description: 'Amazon password', env: 'AMAZON_PASSWORD' }),
+    tld: Flags.string({ char: 't', default: 'de', env: 'AMAZON_TLD' }),
+    yearFilter: Flags.integer({ description: 'Scan only this entire year (backfill)', env: 'AMAZON_YEAR_FILTER' }),
+    pageFilter: Flags.integer({ description: 'Test only a single page, numbered from 1', env: 'AMAZON_PAGE_FILTER' }),
+    lookbackDays: Flags.integer({ default: 90, description: 'Recheck orders placed within this many days', env: 'AMAZON_LOOKBACK_DAYS' }),
+    maxPages: Flags.integer({ default: 500, description: 'Fail if a year exceeds this page safety limit', env: 'AMAZON_MAX_PAGES' })
   };
 
-  private possibleYears: number[] = [];
-  private selectors: AmazonSelectors;
-  private definition: AmazonDefinition;
-  private lastWebsiteRun: WebsiteRun;
-  private lastScrapeWithInvoices: Scrape;
   private currentPage: Page;
-  private options: AmazonOptions;
+  private definition: AmazonDefinition;
+  private filterName = 'timeFilter';
+  private known: Known = {};
+  private knownPath: string;
+  private failures = 0;
+  private readonly processedOrders: Scrape[] = [];
 
   public async run(): Promise<void> {
-    this.options = this.flags;
-    await this.handleOnlyNewOption();
-
-    this.logger.debug(`Options: ${JSON.stringify(this.options, null, 4)}`);
-    this.currentPage = await this.newPage();
-
-    const { amazonSelectors, amazon } = this.getSelectors(this.options.tld);
-    this.selectors = amazonSelectors;
-    this.definition = amazon;
-
-    const loggedIn = await login(this.currentPage, amazonSelectors, this.options, amazon, this.logger, this);
-    let processedOrders: Scrape[] = [];
-
-    if (loggedIn) {
-      if (this.options.debug) {
-        await this.currentPage.setViewport({ width: 1920, height: 1080 });
-      }
-
-      amazon.lang = await this.currentPage.$eval(`html`, el => el.lang);
-      this.logger.debug(`Page language: ${amazon.lang}`);
-
-      await this.goToOrderPage(amazon);
-
-      this.possibleYears = await this.getPossibleYears(this.options.yearFilter);
-      if (this.possibleYears.length === 0) {
-
-        this.logger.info(`No years determined. Exiting.`);
-      } else {
-        processedOrders = await this.processYears();
-      }
-
+    const tld = this.flags.tld;
+    if (!allowedTlds.includes(tld)) throw new Error('Unsupported or invalid AMAZON_TLD');
+    const config = mailConfig();
+    const stateDir = path.resolve(process.env.DOCUDIGGER_STATE_DIR || this.flags.fileDestinationFolder);
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    this.knownPath = path.join(stateDir, 'invoice-sources.json');
+    if (fs.existsSync(this.knownPath)) {
+      this.known = JSON.parse(fs.readFileSync(this.knownPath, 'utf8')) as Known;
+      if (!this.known || typeof this.known !== 'object' || Array.isArray(this.known)) throw new Error('Invalid invoice-source journal');
     }
-    await this.endProcess(DateTime.now(), processedOrders, this.options);
-  }
-
-  private async handleOnlyNewOption(): Promise<void> {
-    if (this.options.onlyNew) {
-      this.logger.info("OnlyNew activated.");
-      this.logger.info("Getting last run");
-      this.lastWebsiteRun = await this.getLastWebsiteRun();
-      this.logger.info(`Getting last run. Got: ${this.lastWebsiteRun}`);
-
-      if (this.lastWebsiteRun?.scrapes.length > 0) {
-        this.lastScrapeWithInvoices = this.lastWebsiteRun.scrapes.find(
-          (scrape) =>
-            scrape.invoices.length > 0 &&
-            scrape.invoices.every(
-              (invoice) => invoice.status == InvoiceStatus.saved || invoice.status == InvoiceStatus.skipped,
-            ),
-        );
-        this.logger.info(`Only invoices since order ${this.lastScrapeWithInvoices.number} will be gathered.`);
-        this.options.pageFilter = 1;
-        this.options.onlyNew = true;
-      } else {
-        this.logger.info("No latest scrape found. Processing all years and pages.");
-        this.options.yearFilter = undefined;
-        this.options.pageFilter = undefined;
+    const mailer = config ? new MailDispatcher(config, this.flags.fileDestinationFolder, path.join(stateDir, 'mail-journal.json'), this.logger) : undefined;
+    let succeeded = false;
+    let problem: Error | undefined;
+    try {
+      if (this.flags.pageFilter !== undefined) integerValue(this.flags.pageFilter, 1, 1, 100000);
+      if (this.flags.yearFilter !== undefined) integerValue(this.flags.yearFilter, 2026, 1995, DateTime.now().year);
+      integerValue(this.flags.lookbackDays, 90, 1, 3650);
+      integerValue(this.flags.maxPages, 500, 1, 100000);
+      this.definition = {
+        tld, loginPage: `https://www.amazon.${tld}/ap/signin`,
+        orderPage: `https://www.amazon.${tld}/your-orders/orders`
+      };
+      this.currentPage = await this.newPage();
+      const configuredUsername = secret('AMAZON_USERNAME');
+      const configuredPassword = secret('AMAZON_PASSWORD');
+      const username = this.flags.username || configuredUsername;
+      const password = this.flags.password || configuredPassword;
+      if (!username) throw new Error('Amazon username is required to bind this data volume to an account');
+      // Keep profile, invoices and recipient journal isolated per Amazon account.
+      const accountFile = path.join(stateDir, 'account.json');
+      const accountKey = sha256(tld + '\n' + username.trim().toLowerCase());
+      if (fs.existsSync(accountFile)) {
+        const account = JSON.parse(fs.readFileSync(accountFile,'utf8'));
+        if (account.key !== accountKey) throw new Error('Amazon account changed; use a different data volume and profile');
       }
+      if (!await login(this.currentPage, selectors, { username, password }, this.definition, this.logger)) throw new Error('Login failed');
+      if (!fs.existsSync(accountFile)) atomicWrite(accountFile, JSON.stringify({ key: accountKey }, null, 2));
+      this.definition.lang = await this.currentPage.$eval('html', el => el.lang || 'de-DE');
+      const available = await this.getPossibleYears();
+      const today = DateTime.now();
+      const years = scanningYears(available, today, this.flags.onlyNew, this.flags.lookbackDays, this.flags.yearFilter);
+      if (!years.length) throw new Error('No matching order-history years; check Amazon layout and filter');
+      for (const year of years) {
+        await this.processYear(year, this.flags.onlyNew && !this.flags.yearFilter ? today.minus({ days: this.flags.lookbackDays }).toISODate() : undefined);
+      }
+      succeeded = this.failures === 0;
+      if (!succeeded) problem = new Error(`${this.failures} order(s) or invoice(s) failed; will be checked again`);
+    } catch (error) {
+      // Do not log raw URLs or browser exceptions containing signed URLs/credentials.
+      problem = error instanceof Error ? error : new Error('Amazon scrape failed');
+      this.logger.error('Amazon scrape did not complete successfully. Check login, filters and site layout.');
+    } finally {
+      try { await this.closeBrowser(); } catch { this.logger.warn('Browser did not close cleanly'); }
+      try { this.writeProcessFile(this.processedOrders, succeeded); } catch { problem = new Error('Failed to write process.json'); }
+      if (mailer) {
+        try {
+          const result = await mailer.flush(succeeded);
+          this.logger.info(`Mail: ${result.sent} accepted, ${result.failed} pending, ${result.baselined} baseline`);
+          if (result.failed) problem = new Error('Some SMTP deliveries remain pending');
+        } catch { problem = new Error('Mail journal or SMTP dispatch failed; pending invoices stay on disk'); }
+      }
+      this.logger.info(`Scrape checked ${this.processedOrders.length} orders; status: ${succeeded ? 'complete' : 'incomplete'}`);
+    }
+    if (problem) {
+      // Print a short safe diagnosis rather than a stack trace containing URLs.
+      const msg = problem.message;
+      const safe = /^(Amazon verification timed out|Amazon requires|Amazon CAPTCHA|Amazon rejected|Amazon did not accept|Amazon password is required|Amazon username is required|Amazon account changed|Order history not verified|Too many Amazon verification|No matching order-history|Invalid integer|Invalid invoice-source|Some SMTP|Mail journal|Failed to write process|\d+ order\(s\)|Page safety limit|Unexpected|Invalid order date)/.test(msg);
+      const diagnosis = safe ? msg : 'Invoice check failed (navigation, layout or storage error); retry on next run';
+      this.logger.error(diagnosis);
+      throw new Error(diagnosis);
     }
   }
 
-  private async goToOrderPage(amazon: AmazonDefinition): Promise<HTTPResponse> {
-    this.logger.debug(`Going to order page...`);
-    return await this.goToYearAndPage(DateTime.now().year, 0, amazon);
+  private async getPossibleYears(): Promise<number[]> {
+    const years = await this.currentPage.$eval(selectors.yearFilter, el => {
+      const field = el as HTMLSelectElement;
+      return { name: field.name, values: Array.from(field.options).map(opt => opt.value) };
+    });
+    this.filterName = years.name === 'orderFilter' ? 'orderFilter' : 'timeFilter';
+    if (this.filterName === 'orderFilter') this.definition.orderPage = `https://www.amazon.${this.definition.tld}/gp/css/order-history`;
+    const available = years.values.map(value => /^year-(\d{4})$/.exec(value)?.[1]).filter(Boolean).map(Number);
+    return available;
   }
 
-  private async processYears(): Promise<Scrape[]> {
-    this.logger.info(`Processing years ${this.possibleYears}`);
-    const processedOrders: Scrape[] = [];
+  private async goToYearPage(year: number, index: number): Promise<void> {
+    await this.currentPage.goto(yearPageUrl(this.definition.orderPage, year, index, this.filterName), { waitUntil: 'domcontentloaded' });
+    if (!isAllowedAmazonUrl(this.currentPage.url(), this.definition.tld) || /\/ap\//.test(new URL(this.currentPage.url()).pathname)) throw new Error('Unexpected authentication challenge while scanning');
+    if (await this.currentPage.$(selectors.captchaPage)) throw new Error('Amazon CAPTCHA requires manual sign-in; not automatically solved');
+    await this.currentPage.waitForSelector(selectors.yearFilter, { timeout: this.selectorWaitTimeout });
+  }
 
-    for (const currentYear of this.possibleYears) {
-      this.logger.info(`Starting year ${currentYear}`);
-      const orderPageCount = await this.getOrderPageCount(currentYear);
-      if (orderPageCount == null) {
-        this.logger.error(`Couldn't get orderPageCount. Exiting.`);
+  private async processYear(year: number, cutoff?: string): Promise<void> {
+    let index = this.flags.pageFilter ? this.flags.pageFilter - 1 : 0;
+    let pages = 0;
+    const fingerprints = new Set<string>();
+    while (true) {
+      if (++pages > this.flags.maxPages) throw new Error('Page safety limit reached; increase AMAZON_MAX_PAGES for this account');
+      await this.goToYearPage(year, index);
+      const cards = await this.currentPage.$$(selectors.orderCards);
+      if (!cards.length) {
+        // An empty result should not be silently interpreted as success on an unknown layout.
+        const empty = await this.currentPage.evaluate(() => /keine bestellungen|keine bestellung|no orders|haven.t placed any orders|did not place any orders/i.test(document.body.innerText));
+        if (!empty) { this.failures++; this.logger.warn('No recognized order cards; possible changed Amazon layout'); }
         return;
       }
-      this.logger.debug(`Got ${orderPageCount} for year ${currentYear}`);
-
-      for (const orderPage of [...Array(orderPageCount).keys()].map(pageNo => pageNo + 1)) {
-        if (this.options.pageFilter && orderPage != this.options.pageFilter) {
-          this.logger.info(`Skipping page ${orderPage} due to page filter`);
-          continue;
-        }
-
-        this.logger.info(`Processing page ${orderPage}`);
-        await this.goToYearAndPage(currentYear, orderPage, this.definition);
-        const onlyNewInvoiceHandled = await this.processOrderPage(orderPage, processedOrders);
-        if (onlyNewInvoiceHandled) {
-          return processedOrders;
+      const signature = await this.currentPage.$$eval(selectors.orderCards, els => els.map(el => el.textContent?.trim().slice(0, 1000)).join('|'));
+      const fingerprint = sha256(signature);
+      if (fingerprints.has(fingerprint)) throw new Error('Unexpected repeated order page; stopping to avoid a pagination loop');
+      fingerprints.add(fingerprint);
+      this.logger.info(`Checking Amazon year ${year}, page ${index + 1} (${cards.length} orders)`);
+      for (const card of cards) {
+        try { await this.processOrder(card, cutoff); }
+        catch {
+          this.failures++;
+          this.logger.warn('An order could not be fully processed; will recheck next run');
         }
       }
-
-      this.logger.info(`Year "${currentYear}" done. ${this.options.yearFilter === currentYear ? 'Skipping next years' : 'Skipping to next year'}`);
-      if (this.options.yearFilter === currentYear) {
-        return processedOrders;
-      }
+      if (this.flags.pageFilter) return;
+      const hasNext = await this.currentPage.evaluate(() => {
+        const last = document.querySelector('ul.a-pagination li.a-last');
+        if (last) return !last.classList.contains('a-disabled') && last.getAttribute('aria-disabled') !== 'true' && Boolean(last.querySelector('a[href]'));
+        return Boolean(document.querySelector('a[rel="next"], .a-pagination a[aria-label*="Weiter"], .a-pagination a[aria-label*="Next"]'));
+      });
+      if (!hasNext) return;
+      index++;
+      await delay(500);
     }
   }
 
-  private async processOrderPage(orderPage: number, processedOrders: Scrape[]): Promise<boolean> {
-    this.logger.info(`Checking page ${orderPage} for orders`);
-    const orderCards = await this.currentPage.$$(this.selectors.orderCards);
-    this.logger.info(`Got ${orderCards.length} orders. Processing...`);
-
-    let onlyNewInvoiceHandled = false;
-
-    for (const [orderIndex, orderCard] of orderCards.entries()) {
-      const { orderNumber, order } = await this.getOrder(orderCard);
-      await this.clickInvoiceSpan(orderCard, orderIndex);
-      const invoiceUrls = await this.getInvoiceUrls(orderIndex);
-
-      if (this.options.onlyNew && (orderNumber == this.lastScrapeWithInvoices?.number)) {
-        this.logger.info(`Order ${orderNumber} already handled. Exiting.`);
-        onlyNewInvoiceHandled = true;
-      }
-
-      order.invoices = this.getInvoices(invoiceUrls, orderIndex);
-      processedOrders.push(order);
-      this.logger.info(`Processing "${processedOrders.length}" orders`);
-
-      if (this.options.onlyNew && onlyNewInvoiceHandled) {
-        break;
-      }
-
-      await this.getInvoiceDocumentsFromOrder(order);
-    }
-
-    return onlyNewInvoiceHandled;
-  }
-
-  private async getOrderPageCount(year: number): Promise<number> {
-    this.logger.debug(`Determining order pages...`);
-    let orderPageCount: number = null;
-    await this.goToYearAndPage(year, 0, this.definition);
-
-    try {
-      orderPageCount = await (await this.currentPage.waitForSelector(this.selectors.pagination, { timeout: this.selectorWaitTimeout })).evaluate((handle: HTMLElement) => parseInt(handle.innerText));
-      this.logger.info(`Determined order pages ${orderPageCount}`);
-    } catch (ex) {
-      orderPageCount = 1;
-      this.logger.error(`Couldn't get orderPageCount ${orderPageCount} within ${this.selectorWaitTimeout}ms. Assume only one page. ${ex.message}`);
-    }
-    this.logger.info(`Page count: ${orderPageCount}`);
-    return orderPageCount;
-  }
-
-  private async goToYearAndPage(year: number, orderPage: number, amazon: AmazonDefinition): Promise<HTTPResponse> {
-    this.logger.debug(`Going to year... ${year} order page ${orderPage}`);
-    const nextPageUrl = new URL(`?ie=UTF8&orderFilter=year-${year}&search=&startIndex=${10 * (orderPage)}`, amazon.orderPage);
-    return await this.currentPage.goto(nextPageUrl.toString());
-  }
-
-  private async clickInvoiceSpan(orderCard: ElementHandle<Element>, orderIndex: number): Promise<void> {
-    const invoiceSpan = await orderCard.$(this.selectors.invoiceSpans);
-    invoiceSpan.click();
-    this.logger.debug(`Checking popover ${orderIndex + 1}`);
-  }
-
-  private getInvoices(invoiceUrls: string[], orderIndex: number): Invoice[] {
-    this.logger.debug(`Getting invoices...`);
-    if (invoiceUrls.length == 0) {
-      this.logger.warn(`No invoices found. Order may be undelivered. Check again later.`);
-      return [];
-    } else {
-      const invoices: Array<Invoice> = invoiceUrls.map(invoiceUrl => ({ url: invoiceUrl, status: InvoiceStatus.determined } as Invoice));
-      this.logger.info(`${invoices.length} invoices found 📃`);
-      this.logger.debug(`Got invoice url ${(orderIndex + 1)} -> ${invoiceUrls}`);
-      return invoices;
-    }
-  }
-
-  private async getInvoiceDocumentsFromOrder(order: Scrape): Promise<void> {
-    this.logger.debug(`Getting invoice documents...`);
-    for (const [invoiceIndex, invoice] of order.invoices.entries()) {
-      const invoiceUrl = invoice.url;
-      await new Promise(resolve => setTimeout(resolve, 100));
-      const pdfPage = await this.newPage();
-      await pdfPage.goto(invoiceUrl);
-      invoice.status = InvoiceStatus.opened;
-
+  private async processOrder(card: ElementHandle<Element>, cutoff?: string): Promise<void> {
+    const details = await card.evaluate((element, s) => {
+      const el = element as HTMLElement;
+      const trigger = el.querySelector(s.invoiceSpans);
+      const links = Array.from(el.querySelectorAll<HTMLAnchorElement>(s.invoiceLinks)).map(a => ({ href: a.href, label: (a.innerText || a.textContent || '') + ' ' + (a.getAttribute('aria-label') || '') }));
+      const numberTexts = Array.from(el.querySelectorAll(s.orderNr)).map(node => node.textContent || '');
+      const dates = Array.from(el.querySelectorAll(s.orderDate)).map(node => node.textContent || '');
+      return { orderText: numberTexts.join(' '), triggerHref: trigger?.getAttribute('href') || '', hasTrigger: Boolean(trigger), dates, links };
+    }, selectors);
+    const orderNumber = getOrderId(details.triggerHref) || getOrderId(details.orderText) || getOrderId(details.links.map(link => link.href).join(' '));
+    if (!details.hasTrigger && !details.links.length) return; // Canceled/undelivered/digital order without invoice.
+    if (!orderNumber) throw new Error('Missing order number');
+    const rawDate = details.dates.find(date => parseOrderDate(date, this.definition.lang));
+    const date = rawDate ? parseOrderDate(rawDate, this.definition.lang) : undefined;
+    if (cutoff && date && date < cutoff) return;
+    if (!date) this.logger.warn('Order date could not be interpreted; including order for safety');
+    const order: Scrape = { number: orderNumber, date: date || 'unknown-date', datePlain: rawDate || '', invoices: [] };
+    this.processedOrders.push(order);
+    let links = details.links;
+    if (details.hasTrigger) {
       try {
-        const fileReaderString = await this.fileHandler.getFileReaderString(pdfPage, invoiceUrl);
-        const fileBuffer = this.fileHandler.getFileBuffer(fileReaderString, invoice, order, invoiceUrl);
-        if (fileBuffer) {
-          this.logger.debug(`Buffer exists`);
-          this.logger.info(`Checking if folder exists. If not, create: ${this.options.fileDestinationFolder}`);
-          const { destPluginFileFolder, pathNormalized } = this.fileHandler.getPaths(invoiceUrl, order, invoiceIndex);
-          this.fileHandler.writeFile(destPluginFileFolder, pathNormalized, invoice, fileBuffer, order);
+        await this.closePopover();
+        const trigger = await card.$(selectors.invoiceSpans);
+        if (!trigger) throw new Error('Invoice trigger disappeared');
+        await trigger.click();
+        await this.currentPage.waitForFunction(sel => Array.from(document.querySelectorAll(sel)).some(el => {
+          const node = el as HTMLElement;
+          return node.getClientRects().length > 0 && node.getAttribute('aria-hidden') !== 'true';
+        }), { timeout: this.selectorWaitTimeout }, selectors.popover);
+        // Wait for either actual download links or a rendered list/explicit unavailability,
+        // not an unrelated previously opened indexed popover.
+        try {
+          await this.currentPage.waitForFunction((popoverSel, linksSel) => Array.from(document.querySelectorAll(popoverSel)).some(el =>
+            (el as HTMLElement).getClientRects().length > 0 && (el.querySelector(linksSel) ||
+              /keine rechnung|rechnung.+nicht verfügbar|noch nicht verfügbar|no invoice|not available|request invoice|rechnung anfordern/i.test((el as HTMLElement).innerText))), { timeout: this.selectorWaitTimeout }, selectors.popover, selectors.invoiceLinks);
+        } catch { /* Inspect visible popover even if no invoice; distinguish unknown layout below. */ }
+        const pop = await this.currentPage.evaluate((popoverSel, linksSel) => {
+          const popover = Array.from(document.querySelectorAll<HTMLElement>(popoverSel)).filter(e => e.getClientRects().length > 0 && e.getAttribute('aria-hidden') !== 'true').pop();
+          if (!popover) return { links: [], text: '', found: false };
+          return { found: true, text: popover.innerText, links: Array.from(popover.querySelectorAll<HTMLAnchorElement>(linksSel)).map(a => ({
+            href: a.href, label: (a.innerText || a.textContent || '') + ' ' + (a.getAttribute('aria-label') || '')
+          })) };
+        }, selectors.popover, selectors.invoiceLinks);
+        links = [...links, ...pop.links];
+        if (!pop.links.length && !details.links.length && !/keine rechnung|rechnung.+nicht verfügbar|noch nicht verfügbar|no invoice|not available|request invoice|rechnung anfordern|bestellübersicht|order summary/i.test(pop.text)) {
+          throw new Error('No recognized invoice links in popover; layout may have changed');
         }
-      } catch (ex) {
-        this.logger.error(`Error while fetching from url "${invoiceUrl}": ${ex.message}`);
+      } finally { await this.closePopover(); }
+    }
+    for (const url of invoiceLinks(links, this.definition.tld)) {
+      const invoice: Invoice = { url, status: InvoiceStatus.determined };
+      order.invoices.push(invoice);
+      try { await this.retrieveInvoice(order, invoice); }
+      catch { this.failures++; this.logger.warn('Invoice download/storage failed; will retry next run'); }
+    }
+  }
+
+  private async closePopover(): Promise<void> {
+    const visible = await this.currentPage.evaluate(sel => Array.from(document.querySelectorAll<HTMLElement>(sel)).some(el => !!el.getClientRects().length && el.getAttribute('aria-hidden') !== 'true'), selectors.popover);
+    if (!visible) return;
+    await this.currentPage.keyboard.press('Escape');
+    try {
+      await this.currentPage.waitForFunction(sel => !Array.from(document.querySelectorAll<HTMLElement>(sel)).some(el => !!el.getClientRects().length && el.getAttribute('aria-hidden') !== 'true'), { timeout: 2000 }, selectors.popover);
+    } catch {
+      const close = await this.currentPage.$('.a-popover[aria-hidden="false"] .a-button-close, .a-popover[aria-hidden="false"] button[aria-label="Schließen"]');
+      if (close) await close.click();
+      await this.currentPage.waitForFunction(sel => !Array.from(document.querySelectorAll<HTMLElement>(sel)).some(el => !!el.getClientRects().length && el.getAttribute('aria-hidden') !== 'true'), { timeout: 3000 }, selectors.popover);
+    }
+  }
+
+  private async retrieveInvoice(order: Scrape, invoice: Invoice): Promise<void> {
+    const key = sha256(order.number + '\n' + invoice.url); // no signed URL persisted
+    const cached = this.known[key];
+    const recheckDays = integerValue(process.env.AMAZON_RECHECK_KNOWN_DAYS, 7, 0, 365);
+    if (cached && Date.now() - Date.parse(cached.checkedAt) < recheckDays * 86400000) {
+      const root = path.resolve(this.flags.fileDestinationFolder);
+      const file = path.resolve(cached.file);
+      if (file.startsWith(root + path.sep) && fs.existsSync(file)) {
+        const stat = fs.lstatSync(file);
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 25 * 1024 * 1024) {
+          const data = fs.readFileSync(file);
+          if (validPdf(data) && sha256(data) === cached.hash) {
+            invoice.path = file; invoice.status = InvoiceStatus.skipped; return;
+          }
+        }
       }
-
-      this.logger.debug(`Closing invoice page`);
-      await pdfPage.close();
     }
-  }
-
-  private async getPossibleYears(yearFilter: number | undefined): Promise<number[]> {
-    this.logger.debug(`Getting possible years...`);
-    let possibleYears: number[];
-
-    if (!yearFilter) {
-      this.logger.info("Year filter undefined. Getting all possible years");
-      this.logger.debug(`Waiting for selector. ${this.selectors.yearFilter} option[value^='year-']`);
-
-      possibleYears = (await this.currentPage.$$eval(`${this.selectors.yearFilter} option[value^='year-']`,
-        (handles: Array<HTMLOptionElement>) => handles.map(option => parseInt(option.innerText))
-      )).filter(n => n)
-
-      this.logger.debug(`Got possible years ${possibleYears}`);
-    } else {
-      this.logger.info(`Year filter set to ${yearFilter}`);
-      possibleYears = [yearFilter];
-    }
-
-    this.logger.debug(`Checking possible years. Got ${possibleYears}`);
-    this.logger.info(`First possible year: ${possibleYears[0]}`);
-    this.logger.info(`Last possible year: ${possibleYears[possibleYears.length - 1]}`);
-    return possibleYears;
-  }
-
-  private async getInvoiceUrls(orderIndex: number): Promise<string[]> {
-    this.logger.debug(`Getting invoice urls...`);
-    let invoiceUrls: string[] = [];
-    const popoverSelectorResolved = this.selectors.popover.replace(`{{index}}`, (orderIndex + 1).toString());
-
-    try {
-      const popover = await this.currentPage.waitForSelector(popoverSelectorResolved, { timeout: this.selectorWaitTimeout });
-      this.logger.debug(`Got popover ${(orderIndex + 1)} -> ${popover}`);
-      const invoiceList = await popover.waitForSelector(this.selectors.invoiceList, { timeout: this.selectorWaitTimeout });
-      invoiceUrls = await invoiceList.$$eval(this.selectors.invoiceLinks, (handles: HTMLAnchorElement[]) => handles.map(a => a.href));
-      this.logger.debug(`Got invoiceUrls ${(orderIndex + 1)} -> ${invoiceUrls}`);
-    } catch (ex) {
-      this.logger.error(`Couldn't get popover ${popoverSelectorResolved} within ${this.selectorWaitTimeout}ms. Skipping. ${ex.message}`);
-    }
-    return invoiceUrls;
-  }
-
-  private async getOrder(orderCard: ElementHandle<Element>): Promise<{ orderNumber: string, order: Scrape }> {
-    this.logger.debug(`Getting order...`);
-    try {
-      const orderNumber: string = await orderCard.$eval(this.selectors.orderNr, (handle: HTMLElement) => handle.innerText.trim());
-      this.logger.info(`Order number: ${orderNumber}`);
-      const orderDate = await orderCard.$eval(this.selectors.orderDate, (handle: HTMLElement) => handle.innerText);
-      const orderDateLuxon = DateTime.fromFormat(orderDate, `DDD`, { locale: this.definition.lang }).toISODate();
-      const order: Scrape = {
-        date: orderDateLuxon,
-        datePlain: orderDate,
-        invoices: [],
-        number: orderNumber
-      };
-      this.logger.debug(`Got Order: ${orderNumber}`);
-      this.logger.info(`Order date: ${orderDate}`);
-      return { orderNumber, order };
-    } catch (error) {
-      this.logger.error(`Failed to get order details: ${error.message}`);
-      throw error;
-    }
-  }
-
-  private async endProcess(starttimestamp: DateTime, orders: Scrape[], options: AmazonOptions): Promise<void> {
-    const endtimestamp = DateTime.now();
-    const timeElapsed = endtimestamp.diff(starttimestamp, [`minutes`]);
-
-    if (orders?.length > 0) {
-      const invoiceCount = orders.reduce((prev, order) => prev + order.invoices.length, 0);
-      this.logger.info(`Processing done. Processed ${invoiceCount} invoices in ${timeElapsed.minutes.toFixed(2)} minutes.`);
-      this.writeProcessFile(orders);
-    }
-
-    if (options.debug) {
-      await this.closeBrowser();
-    }
-
-    exit(this.logger, options.recurring);
-  }
-
-  private getSelectors(tld: string): { amazonSelectors: AmazonSelectors, amazon: AmazonDefinition } {
-    this.logger.debug(`Getting selectors...`);
-    const amazon: AmazonDefinition = {
-      lang: null,
-      tld,
-      loginPage: `https://www.amazon.${tld}/ap/signin?openid.pape.max_auth_age=0&openid.return_to=https%3A%2F%2Fwww.amazon.de%2F%3Fref_%3Dnav_signin&openid.identity=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select&openid.assoc_handle=deflex&openid.mode=checkid_setup&openid.claimed_id=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0%2Fidentifier_select&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0&`,
-      orderPage: `https://www.amazon.${tld}/gp/css/order-history`
-    };
-    return { amazonSelectors, amazon };
+    await delay(250);
+    const buffer = await fetchPdf(this.currentPage, invoice.url, this.definition.tld, 60000);
+    const file = this.fileHandler.save(invoice, order, buffer);
+    this.known[key] = { file, hash: sha256(buffer), checkedAt: new Date().toISOString() };
+    atomicWrite(this.knownPath, JSON.stringify(this.known, null, 2));
   }
 }
